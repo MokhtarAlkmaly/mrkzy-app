@@ -1,3 +1,5 @@
+import { printHtmlDocument } from "@/utils/nativePrint";
+import { esc } from "@/utils/report";
 import { useEffect, useState, useCallback, useMemo } from "react";
 import { Link } from "@/lib/router-compat";
 import { Button } from "@/components/ui/button";
@@ -28,9 +30,14 @@ import {
   Trophy,
   Send,
   Search as SearchIcon,
+  MessageCircle,
 } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import logo from "@/assets/logo.png";
+import { RecallStudents } from "@/components/RecallStudents";
+import { TeacherChatDialog, useChatUnread } from "@/components/TeacherChatDialog";
+import { useAuth } from "@/hooks/useAuth";
+import { ensureTeacherPortalLink } from "@/utils/teacherChat";
 import {
   Student,
   MonthlyRecord,
@@ -43,14 +50,14 @@ import {
   loadAllStudentsWithData,
   loadMonthlyTrackingForMonth,
   saveMonthlyRecord,
-  getPreviousMonthEndPoints,
+  getPreviousEndPointsForPeriod,
   getMonthlyRankings,
-  getLatestTrackedPeriod,
   getActiveYear,
   setActiveYear,
+  getLatestTrackedPeriod,
 } from "@/utils/storage";
-import { RecallStudents } from "@/components/RecallStudents";
 import { getSurahList, getAyahCount, calcPagesBetweenAsync } from "@/utils/quranData";
+import { PRINT_FONT_BODY, PRINT_FONT_FACES } from "@/utils/paper-fonts";
 
 const emptyPoint = (): QuranPoint => ({ surah: null, ayah: null });
 const emptyRecord = (): MonthlyRecord => ({
@@ -66,17 +73,41 @@ const emptyRecord = (): MonthlyRecord => ({
   behaviorScore: "",
 });
 
+// عند فتح القائمة يُمرَّر المحتوى إلى السورة/الآية المرجعية (المختارة، وإلا نقطة
+// «anchor» — مثل بداية القسم لخانة «إلى»)، فلا يبدأ المعلم من الفاتحة كل مرة.
+const scrollToAnchor = (open: boolean) => {
+  if (!open || typeof document === "undefined") return;
+  // Radix يضبط موضع التمرير بنفسه بعد فتح القائمة (ويعيده للأعلى حين لا توجد
+  // قيمة مختارة)، فنعيد المحاولة على فترات قصيرة حتى نغلب ضبطه، ونظلّل العنصر
+  // المرجعي ليكمل المستخدم بالأسهم أو Enter مباشرة.
+  const reveal = () => {
+    const el = document.querySelector<HTMLElement>(
+      '[role="listbox"] [data-quran-anchor="true"]',
+    );
+    if (!el) return;
+    el.scrollIntoView({ block: "center" });
+    el.focus({ preventScroll: true });
+  };
+  [0, 40, 100, 200, 350].forEach((ms) => window.setTimeout(reveal, ms));
+};
+
 // اختيار سورة/آية (من أو إلى) مستخدم بالقسمين
 const QuranPointPicker = ({
   label,
   value,
   onChange,
+  anchor,
 }: {
   label: string;
   value: QuranPoint;
   onChange: (p: QuranPoint) => void;
+  /** نقطة قريبة تُفتح القائمة عندها حين لا توجد قيمة مختارة. */
+  anchor?: QuranPoint;
 }) => {
   const ayahCount = value.surah ? getAyahCount(value.surah) : 0;
+  const surahAnchor = value.surah ?? anchor?.surah ?? null;
+  // الآية المرجعية تُستعمل فقط إن كانت السورة نفسها هي المرجع.
+  const ayahAnchor = value.ayah ?? (anchor?.surah === value.surah ? anchor?.ayah : null) ?? null;
   return (
     <div className="flex flex-col gap-1">
       <span className="text-xs font-semibold text-muted-foreground">{label}</span>
@@ -84,13 +115,18 @@ const QuranPointPicker = ({
         <Select
           value={value.surah?.toString() || ""}
           onValueChange={(v) => onChange({ surah: parseInt(v), ayah: null })}
+          onOpenChange={scrollToAnchor}
         >
           <SelectTrigger className="h-9 min-w-[130px] rounded-lg border-0 bg-background/70 text-xs">
             <SelectValue placeholder="السورة" />
           </SelectTrigger>
           <SelectContent className="max-h-64">
             {getSurahList().map((s) => (
-              <SelectItem key={s.number} value={s.number.toString()}>
+              <SelectItem
+                key={s.number}
+                value={s.number.toString()}
+                data-quran-anchor={s.number === surahAnchor ? "true" : undefined}
+              >
                 {s.number}. {s.name}
               </SelectItem>
             ))}
@@ -99,6 +135,7 @@ const QuranPointPicker = ({
         <Select
           value={value.ayah?.toString() || ""}
           onValueChange={(v) => onChange({ ...value, ayah: parseInt(v) })}
+          onOpenChange={scrollToAnchor}
           disabled={!value.surah}
         >
           <SelectTrigger className="h-9 w-20 rounded-lg border-0 bg-background/70 text-xs">
@@ -106,7 +143,11 @@ const QuranPointPicker = ({
           </SelectTrigger>
           <SelectContent className="max-h-64">
             {Array.from({ length: ayahCount }, (_, i) => i + 1).map((a) => (
-              <SelectItem key={a} value={a.toString()}>
+              <SelectItem
+                key={a}
+                value={a.toString()}
+                data-quran-anchor={a === ayahAnchor ? "true" : undefined}
+              >
                 {a}
               </SelectItem>
             ))}
@@ -119,9 +160,11 @@ const QuranPointPicker = ({
 
 const MonthlyTracking = () => {
   const { toast } = useToast();
+  const { user, viewAs } = useAuth();
+  const chatUserId = !viewAs ? user?.id || "" : "";
+  const [chatOpen, setChatOpen] = useState(false);
   const [students, setStudents] = useState<Student[]>([]);
   const [selectedTeacher, setSelectedTeacher] = useState<string>("الكل");
-  // يُحدَّد من العام النشط عند فتح الصفحة (انظر التأثير أدناه).
   const [year, setYear] = useState<string>("");
   const [month, setMonth] = useState<number>(1);
   const [records, setRecords] = useState<Record<number, MonthlyRecord>>({});
@@ -137,17 +180,29 @@ const MonthlyTracking = () => {
   }>({});
   const [reportStudent, setReportStudent] = useState<Student | null>(null);
   const [reportNote, setReportNote] = useState("");
+  const chatTeacher = selectedTeacher !== "الكل" ? selectedTeacher : "";
+  const chatUnread = useChatUnread(
+    { mode: "owner", teacherName: chatTeacher },
+    !!chatUserId && !!chatTeacher,
+  );
   const [memoPagesMap, setMemoPagesMap] = useState<Record<number, number>>({});
+  // نقطة بداية كل طالب (نهاية آخر شهر مسجَّل قبل الشهر المعروض، ولو في عام سابق)
+  // تُحمَّل مرة واحدة مع الشهر من قاعدة الجهاز، فيُعبَّأ «من» فوراً بلا انتظار.
+  const [carryMap, setCarryMap] = useState<
+    Record<number, { memoFrom: QuranPoint; reviewFrom: QuranPoint }>
+  >({});
 
   const loadData = useCallback(async () => {
     if (!year) return;
     setLoading(true);
-    const [yearStudents, monthData, ranks] = await Promise.all([
+    const [yearStudents, monthData, ranks, carry] = await Promise.all([
       loadAllStudentsWithData(year),
       loadMonthlyTrackingForMonth(year, month),
       getMonthlyRankings(year, month),
+      getPreviousEndPointsForPeriod(year, month),
     ]);
     setStudents(yearStudents);
+    setCarryMap(carry);
     setRecords(monthData);
     setDirty({});
 
@@ -171,26 +226,21 @@ const MonthlyTracking = () => {
     loadData();
   }, [loadData]);
 
-  // تبدأ الصفحة من العام النشط (المختار في باقي صفحات النظام) — لا من أول عام
-  // 1441 — مع فتح آخر شهر سُجّلت فيه متابعة إن كان داخل العام النشط نفسه.
+  // يبدأ هذا القسم دائماً من العام النشط المحفوظ في الإعدادات، مع الاحتفاظ
+  // بآخر شهر مسجل إذا كان داخل العام النشط نفسه.
   useEffect(() => {
     let cancelled = false;
     void (async () => {
-      const [activeYear, latest] = await Promise.all([getActiveYear(), getLatestTrackedPeriod()]);
+      const activeYear = await getActiveYear();
+      const latest = await getLatestTrackedPeriod();
       if (cancelled) return;
-      setYear(activeYear || START_YEAR.toString());
-      if (latest && latest.year === activeYear) setMonth(latest.month);
+      setYear(activeYear);
+      if (latest?.year === activeYear) setMonth(latest.month);
     })();
     return () => {
       cancelled = true;
     };
   }, []);
-
-  // تغيير العام هنا يغيّر العام النشط لكل الصفحات (كما في باقي صفحات الأعوام).
-  const handleYearChange = (value: string) => {
-    setYear(value);
-    void setActiveYear(value);
-  };
 
   const getRecord = (studentId: number): MonthlyRecord =>
     dirty[studentId] || records[studentId] || emptyRecord();
@@ -205,7 +255,41 @@ const MonthlyTracking = () => {
 
   const isDirty = Object.keys(dirty).length > 0;
 
-  // يحسب عدد الأوجه تلقائياً (بالخلفية) لكل طالب/طالبة مفتوحة حالياً، كلما
+  /**
+   * حارس الإدخال غير المحفوظ.
+   *
+   * كان تبديل الشهر أو العام يعيد `loadData()` فيصفّر `dirty` **بصمت**، فيضيع
+   * إدخال ساعات من المتابعة اليدوية بضغطة سهم في القائمة — وهذا أسوأ خطأ ممكن
+   * في شاشة يُدخل فيها المعلم بيانات عشرات الطلاب بلا نت. لذلك نعترض التبديل
+   * ونعرض ماذا سيحدث: حفظ أولاً، أو المتابعة مع فقدان التغييرات.
+   */
+  const [pendingSwitch, setPendingSwitch] = useState<{ year: string; month: number } | null>(null);
+
+  const requestSwitch = (next: { year: string; month: number }) => {
+    if (!isDirty) {
+      applySwitch(next);
+      return;
+    }
+    setPendingSwitch(next);
+  };
+
+  const applySwitch = (next: { year: string; month: number }) => {
+    if (next.year !== year) setYear(next.year);
+    if (next.month !== month) setMonth(next.month);
+  };
+
+  // تحذير المتصفح عند إغلاق الصفحة وفيه تغييرات غير محفوظة.
+  useEffect(() => {
+    if (!isDirty || typeof window === "undefined") return;
+    const handler = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", handler);
+    return () => window.removeEventListener("beforeunload", handler);
+  }, [isDirty]);
+
+  // يحسب عدد الأوجه تلقائياً (بالخلفية) لكل طالب/ة مفتوحة حالياً، كلما
   // تغيّرت نقطة "من" أو "إلى" لقسم الحفظ الجديد
   useEffect(() => {
     expanded.forEach((studentId) => {
@@ -229,7 +313,7 @@ const MonthlyTracking = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [expanded, dirty, records]);
 
-  const toggleExpand = async (studentId: number) => {
+  const toggleExpand = (studentId: number) => {
     const next = new Set(expanded);
     if (next.has(studentId)) {
       next.delete(studentId);
@@ -244,8 +328,8 @@ const MonthlyTracking = () => {
     // بيانات أخرى محفوظة له (مثل مواظبة/سلوك أُدخلت قبل قسم الحفظ)
     const current = getRecord(studentId);
     if (!current.memoFrom.surah && !current.reviewFrom.surah) {
-      const prev = await getPreviousMonthEndPoints(year, studentId, month);
-      if (prev.memoFrom.surah || prev.reviewFrom.surah) {
+      const prev = carryMap[studentId];
+      if (prev && (prev.memoFrom.surah || prev.reviewFrom.surah)) {
         setDirty((d) => ({
           ...d,
           [studentId]: {
@@ -258,41 +342,71 @@ const MonthlyTracking = () => {
     }
   };
 
-  const handleSaveAll = async () => {
-    if (!isDirty) return;
+  /**
+   * حفظ كل السجلات المعدَّلة، وإرجاع هل نجح **الجميع**.
+   *
+   * الحفظ محلي بالكامل (SQLite) ثم يُدرَج في طابور الترحيل، فغياب النت لا
+   * يمنعه. الرسالة القديمة كانت تقول عند أي فشل «تأكد من اتصالك بالإنترنت» —
+   * وهي رسالة مضلّلة تماماً في تطبيق بلا نت: الفشل هنا محلي (لا معرّف مستخدم،
+   * أو وضع اطلاع للقراءة فقط، أو خطأ في قاعدة الجهاز). لذا صارت الرسالة تشرح
+   * السبب الحقيقي، ونجاح الحفظ المحلي يُعلن صراحةً أنه بانتظار الترحيل.
+   */
+  const handleSaveAll = async (): Promise<boolean> => {
+    if (!isDirty) return true;
     setSaving(true);
     const entries = Object.entries(dirty);
     let successCount = 0;
+    let lastError: unknown = null;
     for (const [studentIdStr, record] of entries) {
-      const ok = await saveMonthlyRecord(year, parseInt(studentIdStr), month, record);
-      if (ok) successCount++;
+      try {
+        const ok = await saveMonthlyRecord(year, parseInt(studentIdStr), month, record);
+        if (ok) successCount++;
+        else if (!lastError) lastError = new Error("no-user");
+      } catch (err) {
+        console.error("فشل حفظ المتابعة الشهرية للطالب", studentIdStr, err);
+        lastError = err;
+      }
     }
     setSaving(false);
 
-    if (successCount === entries.length) {
+    const allSaved = successCount === entries.length;
+    if (allSaved) {
       toast({
         title: "تم الحفظ بنجاح",
-        description: `تم حفظ متابعة ${successCount} طالب/طالبة، وتحديث النتيجة السنوية تلقائياً`,
+        description:
+          `حُفظت متابعة ${successCount} طالب/ة على هذا الجهاز، وتحدّثت النتيجة السنوية.` +
+          (navigator.onLine ? "" : " ستُرفع إلى السحابة عند عودة الإنترنت."),
       });
       await loadData();
-    } else {
-      toast({
-        title: "تعذّر حفظ بعض السجلات",
-        description: "تأكد من اتصالك بالإنترنت وحاول مرة أخرى",
-        variant: "destructive",
-      });
+      return true;
     }
+
+    // شرح السبب الحقيقي بدل إلقاء اللوم على «الاتصال».
+    const readOnly = lastError instanceof Error && lastError.name === "ReadOnlyViewError";
+    toast({
+      title:
+        successCount > 0
+          ? `حُفظ ${successCount} من ${entries.length} — وبقي الباقي`
+          : "تعذّر الحفظ",
+      description: readOnly
+        ? "أنت في وضع الاطلاع على بيانات مستخدم آخر، فلا يمكن الحفظ. اخرج من وضع الاطلاع وأعد المحاولة."
+        : `تعذّر الحفظ على هذا الجهاز. السبب: ${
+            lastError instanceof Error ? lastError.message : String(lastError ?? "غير معروف")
+          }. بياناتك المدخلة لا تزال في الشاشة.`,
+      variant: "destructive",
+    });
+    return false;
   };
 
   const monthLabel = TRACKING_MONTHS.find((m) => m.value === month)?.label || "";
 
-  // قائمة المعلمون والمعلمات (فريدة، مرتبة أبجدياً) لتصفية الطلاب والطالبات حسب المعلم/المعلمة
+  // قائمة المعلمين والمعلمات (فريدة، مرتبة أبجدياً) لتصفية الطلاب حسب المعلم/ة
   const teacherOptions = useMemo(() => {
     const names = Array.from(new Set(students.map((s) => s.teacher).filter((t) => t && t.trim())));
     return names.sort((a, b) => a.localeCompare(b, "ar"));
   }, [students]);
 
-  // الطلاب والطالبات المعروضات: مصفّاة حسب المعلم/المعلمة المختارة، ومرتبة أبجدياً بالاسم
+  // الطلاب المعروضون: مصفّون حسب المعلم/ة المختار، ومرتبة أبجدياً بالاسم
   const visibleStudents = useMemo(() => {
     const filtered =
       selectedTeacher === "الكل" ? students : students.filter((s) => s.teacher === selectedTeacher);
@@ -328,9 +442,10 @@ const MonthlyTracking = () => {
       (parseFloat(record.behaviorScore) || 0);
 
     const html = `<!doctype html><html dir="rtl" lang="ar"><head><meta charset="utf-8">
-      <title>تقرير شهري - ${reportStudent.name}</title>
+      <title>تقرير شهري - ${esc(reportStudent.name)}</title>
       <style>
-        body{font-family:Tahoma,Arial,sans-serif;padding:22px;color:#1a3a2a}
+      ${PRINT_FONT_FACES}
+        body{font-family:${PRINT_FONT_BODY};padding:22px;color:#1a3a2a}
         .header{text-align:center;border-bottom:3px solid #2d7a52;padding-bottom:10px;margin-bottom:14px}
         .header img{height:70px}
         .header h1{font-size:19px;color:#2d7a52;margin:6px 0 2px}
@@ -352,11 +467,11 @@ const MonthlyTracking = () => {
         <div class="header">
           <img src="${logo}" alt="الشعار" />
           <h1>مركز إنماء الأهلي الخيري</h1>
-          <h2>التقرير الشهري لمتابعة الطالب/الطالبة</h2>
+          <h2>التقرير الشهري لمتابعة الطالب/ة</h2>
         </div>
         <div class="info">
-          <span><strong>الطالب/الطالبة:</strong> ${reportStudent.name}</span>
-          <span><strong>المعلم/المعلمة:</strong> ${reportStudent.teacher || "-"}</span>
+          <span><strong>الطالب/ة:</strong> ${esc(reportStudent.name)}</span>
+          <span><strong>المعلم/ة:</strong> ${esc(reportStudent.teacher || "-")}</span>
           <span><strong>الشهر:</strong> ${monthLabel} ${year}هـ</span>
         </div>
 
@@ -367,8 +482,8 @@ const MonthlyTracking = () => {
             <td>${point(record.memoFrom)}</td>
             <td>${point(record.memoTo)}</td>
             <td>${memoPages || "-"}</td>
-            <td>${record.memoHifzScore || "-"}</td>
-            <td>${record.memoRecitationScore || "-"}</td>
+            <td>${esc(String(record.memoHifzScore || "-"))}</td>
+            <td>${esc(String(record.memoRecitationScore || "-"))}</td>
           </tr>
         </table>
 
@@ -378,30 +493,29 @@ const MonthlyTracking = () => {
           <tr>
             <td>${point(record.reviewFrom)}</td>
             <td>${point(record.reviewTo)}</td>
-            <td>${record.reviewHifzScore || "-"}</td>
-            <td>${record.reviewRecitationScore || "-"}</td>
+            <td>${esc(String(record.reviewHifzScore || "-"))}</td>
+            <td>${esc(String(record.reviewRecitationScore || "-"))}</td>
           </tr>
         </table>
 
         <h3>المواظبة والسلوك</h3>
         <table>
           <tr><th>المواظبة (10)</th><th>السلوك (10)</th></tr>
-          <tr><td>${record.attendanceScore || "-"}</td><td>${record.behaviorScore || "-"}</td></tr>
+          <tr><td>${esc(String(record.attendanceScore || "-"))}</td><td>${esc(String(record.behaviorScore || "-"))}</td></tr>
         </table>
 
         <div class="total">المجموع الكلي هذا الشهر: ${total.toFixed(1)} من 100</div>
 
-        ${reportNote ? `<div class="note"><div class="note-title">رسالة من المعلم/المعلمة لولي الأمر:</div>${reportNote.replace(/\n/g, "<br/>")}</div>` : ""}
+        ${reportNote ? `<div class="note"><div class="note-title">رسالة من المعلم/ة لولي الأمر:</div>${esc(reportNote).replace(/\n/g, "<br/>")}</div>` : ""}
 
         <div class="signatures">
-          <div class="sig">توقيع المعلم/المعلمة<div class="line">.......................</div></div>
-          <div class="sig">توقيع المشرفة<div class="line">.......................</div></div>
+          <div class="sig">توقيع المعلم/ة<div class="line">.......................</div></div>
+          <div class="sig">توقيع المشرف/ة<div class="line">.......................</div></div>
         </div>
 
         <div class="footer">${new Date().toLocaleDateString("ar-EG", { year: "numeric", month: "long", day: "numeric" })}</div>
       </body></html>`;
 
-    const { printHtmlDocument } = await import("@/utils/nativePrint");
     await printHtmlDocument(html, `تقرير_${reportStudent.name}_${monthLabel}`);
     setReportStudent(null);
   };
@@ -425,7 +539,7 @@ const MonthlyTracking = () => {
                 <SearchIcon className="h-4 w-4" /> بحث المتابعة
               </Button>
             </Link>
-            <Link to="/quran">
+            <Link to="/">
               <Button variant="outline" size="sm" className="gap-1">
                 <Home className="h-4 w-4" /> الرئيسية
               </Button>
@@ -437,7 +551,13 @@ const MonthlyTracking = () => {
           <div className="flex items-center gap-2 rounded-2xl bg-primary/10 px-3 py-2 text-sm text-primary ring-1 ring-primary/10">
             <CalendarDays className="h-4 w-4" />
             <span className="font-semibold">العام</span>
-            <Select value={year} onValueChange={handleYearChange}>
+            <Select
+              value={year}
+              onValueChange={(value) => {
+                requestSwitch({ year: value, month });
+                void setActiveYear(value);
+              }}
+            >
               <SelectTrigger className="h-9 w-24 rounded-xl border-primary/20 bg-background font-bold">
                 <SelectValue />
               </SelectTrigger>
@@ -461,7 +581,10 @@ const MonthlyTracking = () => {
 
           <div className="flex items-center gap-2 rounded-2xl bg-secondary px-3 py-2 text-sm ring-1 ring-primary/10">
             <span className="font-semibold">الشهر</span>
-            <Select value={month.toString()} onValueChange={(v) => setMonth(parseInt(v))}>
+            <Select
+              value={month.toString()}
+              onValueChange={(v) => requestSwitch({ year, month: parseInt(v) })}
+            >
               <SelectTrigger className="h-9 w-32 rounded-xl border-primary/20 bg-background font-bold">
                 <SelectValue />
               </SelectTrigger>
@@ -476,7 +599,7 @@ const MonthlyTracking = () => {
           </div>
 
           <div className="flex items-center gap-2 rounded-2xl bg-emerald-50 px-3 py-2 text-sm ring-1 ring-primary/10">
-            <span className="font-semibold text-emerald-800">المعلم/المعلمة</span>
+            <span className="font-semibold text-emerald-800">المعلم/ة</span>
             <Select value={selectedTeacher} onValueChange={setSelectedTeacher}>
               <SelectTrigger className="h-9 w-36 rounded-xl border-primary/20 bg-background font-bold">
                 <SelectValue />
@@ -490,6 +613,23 @@ const MonthlyTracking = () => {
                 ))}
               </SelectContent>
             </Select>
+            {chatTeacher && chatUserId && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => setChatOpen(true)}
+                className="relative h-9 gap-1.5 rounded-xl border-primary/30 text-xs font-bold"
+              >
+                <MessageCircle className="h-4 w-4" />
+                دردشة
+                {chatUnread > 0 && (
+                  <span className="absolute -left-1.5 -top-1.5 flex h-5 min-w-5 items-center justify-center rounded-full bg-destructive px-1 text-[10px] font-black text-white">
+                    {chatUnread}
+                  </span>
+                )}
+              </Button>
+            )}
           </div>
 
           <Button
@@ -528,8 +668,8 @@ const MonthlyTracking = () => {
           ) : visibleStudents.length === 0 ? (
             <Card className="border-primary/20 p-10 text-center text-muted-foreground">
               {selectedTeacher === "الكل"
-                ? `لا يوجد طلاب وطالبات مسجّلون بعام ${year}هـ — استدعهم من السجل الشامل بالزر أعلاه أو سجّلهم بالجدول الرئيسي`
-                : `لا يوجد طلاب وطالبات لدى المعلم/المعلمة ${selectedTeacher} بعام ${year}هـ`}
+                ? `لا يوجد طلاب مسجّلون بعام ${year}هـ (سجّلهم أولاً بالجدول الرئيسي)`
+                : `لا يوجد طلاب لدى المعلم/ة ${selectedTeacher} بعام ${year}هـ`}
             </Card>
           ) : (
             visibleStudents.map((student) => {
@@ -566,11 +706,13 @@ const MonthlyTracking = () => {
                           <QuranPointPicker
                             label="من"
                             value={record.memoFrom}
+                            anchor={carryMap[student.id]?.memoFrom}
                             onChange={(p) => updateField(student.id, "memoFrom", p)}
                           />
                           <QuranPointPicker
                             label="إلى"
                             value={record.memoTo}
+                            anchor={record.memoFrom}
                             onChange={(p) => updateField(student.id, "memoTo", p)}
                           />
                           <div className="flex flex-col gap-1">
@@ -617,11 +759,13 @@ const MonthlyTracking = () => {
                           <QuranPointPicker
                             label="من"
                             value={record.reviewFrom}
+                            anchor={carryMap[student.id]?.reviewFrom}
                             onChange={(p) => updateField(student.id, "reviewFrom", p)}
                           />
                           <QuranPointPicker
                             label="إلى"
                             value={record.reviewTo}
+                            anchor={record.reviewFrom}
                             onChange={(p) => updateField(student.id, "reviewTo", p)}
                           />
                           <div className="flex flex-col gap-1">
@@ -723,7 +867,7 @@ const MonthlyTracking = () => {
           </DialogHeader>
           <div className="space-y-2">
             <label className="text-sm font-semibold text-muted-foreground">
-              رسالة من المعلم/المعلمة لولي الأمر (اختياري)
+              رسالة من المعلم/ة لولي الأمر (اختياري)
             </label>
             <Textarea
               value={reportNote}
@@ -742,6 +886,64 @@ const MonthlyTracking = () => {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {/* حارس التبديل: لا تضيع ساعات إدخال بضغطة سهم في القائمة */}
+      <Dialog
+        open={pendingSwitch !== null}
+        onOpenChange={(open) => !open && setPendingSwitch(null)}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>لديك إدخالات غير محفوظة</DialogTitle>
+          </DialogHeader>
+          <p className="text-sm leading-relaxed text-muted-foreground">
+            أدخلت متابعة {Object.keys(dirty).length} طالب/ة لشهر {monthLabel} ولم تُحفظ بعد. إن
+            انتقلت الآن ستُفقد هذه الإدخالات.
+          </p>
+          <DialogFooter className="flex-wrap gap-2">
+            <Button variant="outline" onClick={() => setPendingSwitch(null)}>
+              ابقَ هنا
+            </Button>
+            <Button
+              variant="outline"
+              className="text-destructive"
+              onClick={() => {
+                const next = pendingSwitch;
+                setPendingSwitch(null);
+                // التجاهل الصريح يفقد التغييرات لكنه ينفّذ ما طلبه المستخدم.
+                setDirty({});
+                if (next) applySwitch(next);
+              }}
+            >
+              تجاهل الإدخالات وانتقل
+            </Button>
+            <Button
+              onClick={async () => {
+                const next = pendingSwitch;
+                const saved = await handleSaveAll();
+                // لا ننتقل إلا إذا نجح الحفظ فعلاً، وإلا بقيت البيانات في الشاشة.
+                if (saved && next) {
+                  setPendingSwitch(null);
+                  applySwitch(next);
+                }
+              }}
+              className="gap-1"
+            >
+              <Save className="h-4 w-4" /> احفظ ثم انتقل
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      {chatTeacher && chatUserId && (
+        <TeacherChatDialog
+          open={chatOpen}
+          onOpenChange={setChatOpen}
+          mode="owner"
+          title={chatTeacher}
+          teacherName={chatTeacher}
+          getShareLink={() => ensureTeacherPortalLink(chatUserId, chatTeacher, year, month)}
+        />
+      )}
     </div>
   );
 };
